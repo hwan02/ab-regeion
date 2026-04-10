@@ -6,21 +6,21 @@
   2. playwright install chromium
   3. python airbnb_crawler.py
 
-실행 → 지역명 입력 → 크롤링 → 엑셀 저장 (3개 시트)
+실행 → 지역명 입력 → 크롤링 → 엑셀 저장 (2개 시트)
   - 시트1: 지역 요약
   - 시트2: 지역 (핵심)
-  - 시트3: 수익
 """
 
 import asyncio
 import sys
 import re
+import json
 import calendar
 from datetime import datetime, date, timedelta
 from playwright.async_api import async_playwright
 import pandas as pd
 from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, numbers
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 # stdout 버퍼링 해제 (실시간 출력)
@@ -66,38 +66,60 @@ def get_this_month_info():
     return get_month_info(today.year, today.month)
 
 
-async def search_listings(page, region: str):
-    """에어비앤비에서 지역 검색 → 숙소 URL 최대 MAX_PER_REGION개 수집"""
-    print(f"\n  '{region}' 검색 중...")
-
-    search_url = (
+async def search_with_prices(page, region: str, checkin=None, checkout=None,
+                             max_results=None):
+    """검색 페이지 → 카드에서 room_id + 가격 추출
+    max_results: 수집 상한 (기본 MAX_PER_REGION)
+    """
+    limit = max_results or MAX_PER_REGION
+    url = (
         f"https://www.airbnb.co.kr/s/{region}/homes"
         f"?adults={MIN_GUESTS}"
         f"&room_types[]=Entire+home%2Fapt"
     )
-    await page.goto(search_url, wait_until="domcontentloaded", timeout=90000)
-    await page.wait_for_timeout(5000)
-    print(f"    페이지 로드 완료, 숙소 링크 수집 중...")
+    if checkin and checkout:
+        url += f"&checkin={checkin}&checkout={checkout}"
 
-    links = []
+    print(f"    검색 중...")
+    await page.goto(url, wait_until="domcontentloaded", timeout=90000)
+    await page.wait_for_timeout(5000)
+
+    results = []
     seen = set()
 
-    for _ in range(5):  # 최대 5페이지
-        cards = await page.query_selector_all('a[href*="/rooms/"]')
+    for _ in range(8):  # 최대 8페이지
+        cards = await page.query_selector_all('[itemprop="itemListElement"]')
         for card in cards:
-            href = await card.get_attribute("href") or ""
-            m = re.search(r"/rooms/(\d+)", href)
-            if not m:
+            link_el = await card.query_selector('a[href*="/rooms/"]')
+            if not link_el:
                 continue
+            href = await link_el.get_attribute("href") or ""
+            m = re.search(r'/rooms/(\d+)', href)
+            if not m or m.group(1) in seen:
+                continue
+
             room_id = m.group(1)
-            if room_id in seen:
-                continue
             seen.add(room_id)
-            links.append(f"https://www.airbnb.co.kr/rooms/{room_id}")
-            if len(links) >= MAX_PER_REGION:
+
+            # 카드 텍스트에서 가격 추출
+            card_text = await card.inner_text()
+            price_m = re.search(r'₩([\d,]+)', card_text)
+            price = None
+            if price_m:
+                val = int(price_m.group(1).replace(',', ''))
+                if 10000 <= val <= 5000000:
+                    price = val
+
+            results.append({
+                "room_id": room_id,
+                "url": f"https://www.airbnb.co.kr/rooms/{room_id}",
+                "price": price,
+            })
+
+            if len(results) >= limit:
                 break
 
-        if len(links) >= MAX_PER_REGION:
+        if len(results) >= limit:
             break
 
         # 다음 페이지 버튼
@@ -107,32 +129,27 @@ async def search_listings(page, region: str):
         await next_btn.click()
         await page.wait_for_timeout(3000)
 
-    print(f"    -> {len(links)}개 링크 수집 완료")
-    return links[:MAX_PER_REGION]
-
-
-async def parse_price(page):
-    """현재 페이지에서 1박 가격 파싱"""
-    selectors = [
-        'span[data-testid="price-summary"] span[aria-hidden="true"]',
-        'div[data-testid="price-summary"] span',
-        'span._tyxjp1',
-        'div._1jo4hgw span',
-    ]
-    for sel in selectors:
-        el = await page.query_selector(sel)
-        if el:
-            txt = re.sub(r'[^\d]', '', await el.inner_text())
-            if txt:
-                return int(txt)
-    return None
+    print(f"    -> {len(results)}개 링크 수집 완료")
+    return results
 
 
 async def get_listing_detail(page, url: str, region: str):
-    """숙소 상세 페이지 → 모든 데이터 파싱"""
+    """상세 페이지 → JSON metadata + body text + Calendar API"""
+    calendar_data = {}
+
+    async def on_response(response):
+        if "PdpAvailabilityCalendar" in response.url:
+            try:
+                body = await response.json()
+                calendar_data["response"] = body
+            except:
+                pass
+
+    page.on("response", on_response)
+
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(2500)
+        await page.wait_for_timeout(3000)
 
         data = {
             "지역": region,
@@ -159,118 +176,92 @@ async def get_listing_detail(page, url: str, region: str):
         if h1:
             data["숙소명"] = (await h1.inner_text()).strip()
 
-        # ── 평점 / 리뷰수 ──
+        # ── JSON metadata: rating, reviews, capacity ──
+        el = await page.query_selector('#data-deferred-state-0')
+        if el:
+            try:
+                jdata = json.loads(await el.inner_text())
+                logging_data = (
+                    jdata["niobeClientData"][0][1]["data"]
+                    ["presentation"]["stayProductDetailPage"]
+                    ["sections"]["metadata"]["loggingContext"]
+                    ["eventDataLogging"]
+                )
+                data["최대인원"] = logging_data.get("personCapacity")
+                data["평점"] = logging_data.get("guestSatisfactionOverall")
+                data["리뷰수"] = logging_data.get("visibleReviewCount")
+            except:
+                pass
+
+        # ── body text: 방/욕실/침대 ──
         page_text = await page.inner_text("body")
 
-        rating_m = re.search(r'(\d\.\d+)\s*(?:점|·|\()', page_text)
-        if rating_m:
-            data["평점"] = float(rating_m.group(1))
+        r_m = re.search(r'침실\s*(\d+)\s*개', page_text)
+        b_m = re.search(r'욕실\s*(\d+(?:\.\d+)?)\s*개', page_text)
+        bed_m = re.search(r'침대\s*(\d+)\s*개', page_text)
 
-        review_m = re.search(r'후기\s*(\d+)개|(\d+)개\s*후기|(\d+)\s*reviews?', page_text)
-        if review_m:
-            num = review_m.group(1) or review_m.group(2) or review_m.group(3)
-            data["리뷰수"] = int(num)
+        if r_m:
+            data["방수"] = int(r_m.group(1))
+        if b_m:
+            data["화장실수"] = float(b_m.group(1))
+        if bed_m:
+            data["침대종류"] = f"침대 {bed_m.group(1)}개"
 
-        # ── 인원 / 방 / 화장실 ──
-        overview_els = await page.query_selector_all(
-            'ol li, ul li, [data-testid*="overview"] span, '
-            '[data-section-id="OVERVIEW_DEFAULT"] li'
-        )
-        overview_text = " ".join(
-            [(await el.inner_text()).strip() for el in overview_els]
-        )
-
-        g = re.search(r'(\d+)\s*(?:명|인)', overview_text)
-        r = re.search(r'(\d+)\s*(?:침실|룸|베드룸|bedroom)', overview_text, re.IGNORECASE)
-        b = re.search(r'(\d+(?:\.\d+)?)\s*(?:욕실|화장실|bathroom)', overview_text, re.IGNORECASE)
-
-        if g:
-            data["최대인원"] = int(g.group(1))
-        if r:
-            data["방수"] = int(r.group(1))
-        if b:
-            data["화장실수"] = float(b.group(1))
+        # 최대인원 fallback (JSON 실패시 body text에서 추출)
+        if data["최대인원"] is None:
+            g_m = re.search(r'(?:최대\s*)?(?:인원\s*)?(\d+)\s*명', page_text)
+            if g_m:
+                data["최대인원"] = int(g_m.group(1))
 
         # 최대인원 필터
         if data["최대인원"] is not None and data["최대인원"] < MIN_GUESTS:
             print(f"      최대인원 {data['최대인원']}명 -> 스킵")
+            page.remove_listener("response", on_response)
             return None
 
-        # ── 침대 종류 ──
-        bed_el = await page.query_selector(
-            '[data-testid="OVERVIEW_DEFAULT_sleeping_arrangement"]'
-        )
-        if bed_el:
-            data["침대종류"] = (await bed_el.inner_text()).strip().replace("\n", ", ")[:80]
+        # ── 달력 스크롤 → Calendar API 트리거 ──
+        for cs in [
+            '[data-section-id="AVAILABILITY_CALENDAR_INLINE"]',
+            '[data-plugin-in-point-id="AVAILABILITY_CALENDAR_INLINE"]',
+        ]:
+            cal_el = await page.query_selector(cs)
+            if cal_el:
+                await cal_el.scroll_into_view_if_needed()
+                await page.wait_for_timeout(2500)
+                break
 
-        # ── 평일 가격 (다음 주 월요일 1박) ──
-        today = date.today()
-        mon_offset = (7 - today.weekday()) % 7 or 7
-        weekday_in = today + timedelta(days=mon_offset)
-        weekday_out = weekday_in + timedelta(days=1)
-
-        await page.goto(
-            f"{url}?check_in={weekday_in}&check_out={weekday_out}&adults={MIN_GUESTS}",
-            wait_until="domcontentloaded", timeout=60000,
-        )
-        await page.wait_for_timeout(2000)
-        data["평일가격"] = await parse_price(page)
-
-        # ── 주말 가격 (다음 주 금요일 1박) ──
-        fri_offset = (4 - today.weekday()) % 7 or 7
-        weekend_in = today + timedelta(days=fri_offset)
-        weekend_out = weekend_in + timedelta(days=1)
-
-        await page.goto(
-            f"{url}?check_in={weekend_in}&check_out={weekend_out}&adults={MIN_GUESTS}",
-            wait_until="domcontentloaded", timeout=60000,
-        )
-        await page.wait_for_timeout(2000)
-        data["주말가격"] = await parse_price(page)
-
-        # ── 달력 파싱 → 예약률 ──
+        # ── Calendar API → 예약률 ──
         first_day, total_days, weekday_count, weekend_count = get_this_month_info()
         data["이번달 총일수"] = total_days
         data["이번달 평일일수"] = weekday_count
         data["이번달 주말일수"] = weekend_count
 
-        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(2500)
+        if calendar_data.get("response"):
+            try:
+                months = (
+                    calendar_data["response"]["data"]["merlin"]
+                    ["pdpAvailabilityCalendar"]["calendarMonths"]
+                )
+                for month_data in months:
+                    if (month_data["month"] == first_day.month
+                            and month_data["year"] == first_day.year):
+                        days = month_data["days"]
+                        booked = sum(1 for d in days if not d["available"])
+                        data["이번달 예약일수"] = booked
+                        data["이번달 예약률"] = round(booked / total_days, 4)
+                        break
+            except:
+                pass
 
-        # 달력 섹션으로 스크롤
-        cal_el = await page.query_selector(
-            '[data-section-id="AVAILABILITY_CALENDAR_INLINE"], '
-            '[data-testid="availability-calendar"], '
-            '[data-testid="datepicker-controller"]'
-        )
-        if cal_el:
-            await cal_el.scroll_into_view_if_needed()
-            await page.wait_for_timeout(1000)
-
-        # 이번 달 날짜 셀에서 blocked 여부 확인
-        month_label = f"{first_day.month}월"
-        all_tds = await page.query_selector_all("td[aria-label]")
-        booked = 0
-        found = 0
-        for td in all_tds:
-            label = (await td.get_attribute("aria-label")) or ""
-            if month_label not in label:
-                continue
-            found += 1
-            blocked = await td.get_attribute("data-is-day-blocked")
-            aria_dis = await td.get_attribute("aria-disabled")
-            cls = (await td.get_attribute("class")) or ""
-            if blocked == "true" or aria_dis == "true" or "disabled" in cls:
-                booked += 1
-
-        if found > 0:
-            data["이번달 예약일수"] = booked
-            data["이번달 예약률"] = round(booked / total_days, 4)
-
+        page.remove_listener("response", on_response)
         return data
 
     except Exception as e:
         print(f"      파싱 오류: {e}")
+        try:
+            page.remove_listener("response", on_response)
+        except:
+            pass
         return None
 
 
@@ -305,9 +296,15 @@ def _set_col_widths(ws, widths):
 
 
 def save_to_excel(all_data: list, output_path: str):
-    """3개 시트 엑셀 저장"""
+    """2개 시트 엑셀 저장"""
     wb = Workbook()
     df = pd.DataFrame(all_data)
+
+    # 숫자 컬럼 타입 보정
+    for col in ["최대인원", "방수", "화장실수", "평점", "리뷰수",
+                "평일가격", "주말가격", "이번달 예약일수", "이번달 예약률"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
 
     # ═══════════════════════════════════════════════════
     # 시트 1: 지역 요약
@@ -335,9 +332,10 @@ def save_to_excel(all_data: list, output_path: str):
         # 추정 월매출 = (평일가격 x 평일일수 + 주말가격 x 주말일수) x 예약률
         _, total_days, wd_count, we_count = get_this_month_info()
         est_revenue = None
-        if avg_weekday and avg_weekend and avg_rate:
+        eff_weekend = avg_weekend or avg_weekday  # 주말가격 없으면 평일가격 대체
+        if avg_weekday and eff_weekend and avg_rate:
             est_revenue = round(
-                (avg_weekday * wd_count + avg_weekend * we_count) * avg_rate
+                (avg_weekday * wd_count + eff_weekend * we_count) * avg_rate
             )
 
         row_vals = [
@@ -378,11 +376,24 @@ def save_to_excel(all_data: list, output_path: str):
         "지역", "숙소명", "숙소 링크", "최대인원", "방수", "화장실수",
         "침대종류", "평점", "리뷰수", "평일가격", "주말가격",
         "이번달 예약일수", "이번달 총일수", "이번달 평일일수", "이번달 주말일수",
-        "이번달 예약률", "검색일자",
+        "이번달 예약률", "추정 월수익", "검색일자",
     ]
     _style_header(ws2, headers2)
 
+    _, total_days, wd_count, we_count = get_this_month_info()
+
     for ri, d in enumerate(all_data, 2):
+        # 추정 월수익 계산 (주말가격 없으면 평일가격으로 대체)
+        weekday_p = d.get("평일가격")
+        weekend_p = d.get("주말가격") or weekday_p
+        rate = d.get("이번달 예약률")
+        est_revenue = None
+        if weekday_p and weekend_p and rate:
+            est_revenue = round(
+                (weekday_p * wd_count + weekend_p * we_count) * rate
+            )
+        d["추정 월수익"] = est_revenue
+
         for ci, h in enumerate(headers2, 1):
             val = d.get(h, "")
             ws2.cell(row=ri, column=ci, value=val)
@@ -400,6 +411,13 @@ def save_to_excel(all_data: list, output_path: str):
             if isinstance(cell.value, (int, float)):
                 cell.number_format = "#,##0"
 
+        # 추정 월수익 서식
+        cell_rev = ws2.cell(row=ri, column=17)
+        if isinstance(cell_rev.value, (int, float)):
+            cell_rev.number_format = "#,##0"
+            if cell_rev.value >= 5_000_000:
+                cell_rev.font = Font(bold=True, color="FF0000", name="Arial", size=9)
+
         # 링크 하이퍼링크
         cell_link = ws2.cell(row=ri, column=3)
         if cell_link.value and str(cell_link.value).startswith("http"):
@@ -407,86 +425,8 @@ def save_to_excel(all_data: list, output_path: str):
             cell_link.value = "바로가기"
             cell_link.font = LINK_FONT
 
-    _set_col_widths(ws2, [10, 28, 10, 8, 6, 8, 22, 6, 8, 12, 12, 12, 10, 12, 12, 10, 12])
+    _set_col_widths(ws2, [10, 28, 10, 8, 6, 8, 22, 6, 8, 12, 12, 12, 10, 12, 12, 10, 14, 12])
     ws2.freeze_panes = "A2"
-
-    # ═══════════════════════════════════════════════════
-    # 시트 3: 수익 — 추정 매출 분석
-    # ═══════════════════════════════════════════════════
-    ws3 = wb.create_sheet("수익")
-
-    headers3 = [
-        "지역", "숙소명", "숙소 링크",
-        "평일가격", "주말가격",
-        "이번달 예약률",
-        "이번달 평일일수", "이번달 주말일수",
-        "추정 평일매출", "추정 주말매출", "추정 월매출",
-        "평점", "리뷰수",
-    ]
-    _style_header(ws3, headers3, fill_color="2E86AB")
-
-    _, total_days, wd_count, we_count = get_this_month_info()
-
-    for ri, d in enumerate(all_data, 2):
-        weekday_p = d.get("평일가격")
-        weekend_p = d.get("주말가격")
-        rate = d.get("이번달 예약률")
-
-        est_weekday_rev = None
-        est_weekend_rev = None
-        est_total_rev = None
-
-        if weekday_p and rate:
-            est_weekday_rev = round(weekday_p * wd_count * rate)
-        if weekend_p and rate:
-            est_weekend_rev = round(weekend_p * we_count * rate)
-        if est_weekday_rev is not None and est_weekend_rev is not None:
-            est_total_rev = est_weekday_rev + est_weekend_rev
-
-        row_vals = [
-            d.get("지역", ""),
-            d.get("숙소명", ""),
-            d.get("숙소 링크", ""),
-            weekday_p,
-            weekend_p,
-            rate,
-            wd_count,
-            we_count,
-            est_weekday_rev,
-            est_weekend_rev,
-            est_total_rev,
-            d.get("평점"),
-            d.get("리뷰수"),
-        ]
-        for ci, val in enumerate(row_vals, 1):
-            ws3.cell(row=ri, column=ci, value=val)
-
-        _style_data_row(ws3, ri, len(headers3))
-
-        # 서식
-        for ci in (4, 5, 9, 10, 11):
-            cell = ws3.cell(row=ri, column=ci)
-            if isinstance(cell.value, (int, float)):
-                cell.number_format = "#,##0"
-
-        cell_rate = ws3.cell(row=ri, column=6)
-        if isinstance(cell_rate.value, float):
-            cell_rate.number_format = "0.0%"
-
-        # 링크 하이퍼링크
-        cell_link = ws3.cell(row=ri, column=3)
-        if cell_link.value and str(cell_link.value).startswith("http"):
-            cell_link.hyperlink = cell_link.value
-            cell_link.value = "바로가기"
-            cell_link.font = LINK_FONT
-
-        # 월매출 강조 (500만원 이상)
-        cell_rev = ws3.cell(row=ri, column=11)
-        if isinstance(cell_rev.value, (int, float)) and cell_rev.value >= 5_000_000:
-            cell_rev.font = Font(bold=True, color="FF0000", name="Arial", size=9)
-
-    _set_col_widths(ws3, [10, 28, 10, 12, 12, 10, 12, 12, 14, 14, 16, 6, 8])
-    ws3.freeze_panes = "A2"
 
     wb.save(output_path)
     print(f"\n  엑셀 저장 완료 -> {output_path}")
@@ -511,6 +451,15 @@ async def main():
     ).strip() or "airbnb_result.xlsx"
     if not output_file.endswith(".xlsx"):
         output_file += ".xlsx"
+
+    # 평일/주말 날짜 계산
+    today = date.today()
+    mon_offset = (7 - today.weekday()) % 7 or 7
+    weekday_in = today + timedelta(days=mon_offset)
+    weekday_out = weekday_in + timedelta(days=1)
+    fri_offset = (4 - today.weekday()) % 7 or 7
+    weekend_in = today + timedelta(days=fri_offset)
+    weekend_out = weekend_in + timedelta(days=1)
 
     all_data = []
 
@@ -544,18 +493,34 @@ async def main():
             print(f"  지역: {region}")
             print(f"{'─' * 40}")
 
-            links = await search_listings(page, region)
+            # 1단계: 평일 검색 → room_id + 평일가격
+            print(f"\n  [1/3] 평일 가격 수집 (체크인: {weekday_in})")
+            weekday_results = await search_with_prices(
+                page, region, weekday_in, weekday_out
+            )
+
+            # 2단계: 주말 검색 → room_id + 주말가격 (많이 수집해서 매칭률 UP)
+            print(f"\n  [2/3] 주말 가격 수집 (체크인: {weekend_in})")
+            weekend_results = await search_with_prices(
+                page, region, weekend_in, weekend_out, max_results=100
+            )
+            weekend_prices = {r["room_id"]: r["price"] for r in weekend_results}
+
+            # 3단계: 상세 페이지 (평일 결과 기준)
+            print(f"\n  [3/3] 상세 정보 수집 ({len(weekday_results)}개)")
             region_collected = 0
 
-            for i, link in enumerate(links):
-                print(f"  [{i + 1}/{len(links)}] 수집 중...")
-                detail = await get_listing_detail(page, link, region)
+            for i, item in enumerate(weekday_results):
+                print(f"  [{i + 1}/{len(weekday_results)}] 수집 중...")
+                detail = await get_listing_detail(page, item["url"], region)
                 if detail:
+                    detail["평일가격"] = item["price"]
+                    detail["주말가격"] = weekend_prices.get(item["room_id"])
                     all_data.append(detail)
                     region_collected += 1
                     name = detail["숙소명"][:20] or "(이름 없음)"
                     price_str = (
-                        f"{detail['평일가격']:,}원" if detail["평일가격"] else "-"
+                        f"{item['price']:,}원" if item["price"] else "-"
                     )
                     rate_str = (
                         f"{detail['이번달 예약률'] * 100:.1f}%"
